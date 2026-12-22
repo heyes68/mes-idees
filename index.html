@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mes Idées">
+<meta name="theme-color" content="#f6f3ee">
+<title>Mes Idées</title>
+<style>
+:root{--fond:#f6f3ee;--carte:#fff;--texte:#1d1b18;--doux:#6d675e;--trait:#e2ddd4;--accent:#c2410c}
+@media(prefers-color-scheme:dark){:root{--fond:#171513;--carte:#23201d;--texte:#f3efe9;--doux:#a49d93;--trait:#37332e;--accent:#fb7a3c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fond);color:var(--texte);font:16px/1.45 system-ui,sans-serif;padding:env(safe-area-inset-top) 16px 150px}
+h1{font-size:24px;margin:16px 0 12px;display:flex;justify-content:space-between;align-items:center}
+input,textarea,button,select{font:inherit;color:inherit;background:var(--carte);border:1px solid var(--trait);border-radius:12px;padding:10px 12px}
+input,textarea{width:100%}
+textarea{min-height:120px}
+button{cursor:pointer}
+.ligne{display:flex;gap:8px;margin:8px 0;flex-wrap:wrap}
+.ligne>input{flex:1;width:auto}
+article{background:var(--carte);border:1px solid var(--trait);border-radius:16px;padding:14px;margin:10px 0;cursor:pointer}
+article h2{font-size:17px;margin:0 0 4px}
+article p{margin:4px 0;white-space:pre-wrap}
+small{color:var(--doux)}
+.barre{position:fixed;left:0;right:0;bottom:0;background:var(--fond);border-top:1px solid var(--trait);padding:10px 16px calc(10px + env(safe-area-inset-bottom));display:flex;justify-content:space-around;align-items:center}
+#micro{width:76px;height:76px;border-radius:50%;background:var(--accent);border:0;color:#fff;font-size:30px}
+#micro.actif{animation:pouls 1.2s infinite}
+@keyframes pouls{50%{transform:scale(1.08);opacity:.75}}
+dialog{width:min(94vw,560px);max-height:88vh;border:1px solid var(--trait);border-radius:18px;background:var(--fond);color:var(--texte);padding:16px}
+#etat{color:var(--accent);min-height:22px}
+.sortie{white-space:pre-wrap;user-select:text}
+</style>
+</head>
+<body>
+<h1>Mes Idées <button id="reglages" aria-label="Réglages">⚙️</button></h1>
+<input id="recherche" type="search" placeholder="Rechercher un mot ou un #tag">
+<div id="etat" role="status"></div>
+<div id="attente"></div>
+<main id="liste"></main>
+
+<div class="barre">
+  <button id="ecrire">✏️ Écrire</button>
+  <button id="micro" aria-label="Enregistrer">🎙️</button>
+  <button id="demander">✨ Demander</button>
+</div>
+
+<dialog id="boite"></dialog>
+
+<script>
+const $ = id => document.getElementById(id);
+const lire = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const garder = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+let reglages = lire('reglages', {url: '', code: ''});
+let notes = lire('notes', []);
+
+function el(tag, texte, attrs = {}) {
+  const e = document.createElement(tag);
+  if (texte != null) e.textContent = texte;
+  Object.assign(e, attrs);
+  return e;
+}
+const bouton = (texte, onclick) => el('button', texte, {type: 'button', onclick});
+const etat = t => { $('etat').textContent = t || ''; };
+
+async function api(action, donnees = {}) {
+  if (!reglages.url) throw new Error('Configure d’abord l’adresse dans ⚙️.');
+  // text/plain évite la requête préalable CORS, qu'Apps Script ne gère pas.
+  const r = await fetch(reglages.url, {method: 'POST', headers: {'Content-Type': 'text/plain;charset=utf-8'},
+    body: JSON.stringify({action, code: reglages.code, ...donnees})});
+  const j = await r.json().catch(() => { throw new Error('Réponse illisible : vérifie l’adresse /exec et l’accès « Tout le monde ».'); });
+  if (!j.ok) throw new Error(j.erreur);
+  return j.data;
+}
+
+/* File d'attente locale : un enregistrement n'est effacé qu'une fois dans le Sheets. */
+let base;
+function bd() {
+  return base ||= new Promise((ok, non) => {
+    const o = indexedDB.open('mes-idees', 1);
+    o.onupgradeneeded = () => o.result.createObjectStore('file', {keyPath: 'id'});
+    o.onsuccess = () => ok(o.result);
+    o.onerror = () => non(o.error);
+  });
+}
+async function file(mode, action) {
+  const t = (await bd()).transaction('file', mode);
+  const req = action(t.objectStore('file'));
+  return new Promise((ok, non) => { t.oncomplete = () => ok(req.result); t.onerror = t.onabort = () => non(t.error); });
+}
+
+let envoi = false;
+async function envoyer() {
+  if (envoi) return;
+  envoi = true;
+  let erreur = '';
+  try {
+    let attente;
+    while ((attente = await file('readonly', s => s.getAll())).length && !erreur) {
+      for (const item of attente) {
+        etat('Envoi et transcription…');
+        try {
+          const note = await api(item.action, item.donnees);
+          await file('readwrite', s => s.delete(item.id));
+          notes = [note, ...notes.filter(n => n.id !== note.id)];
+          garder('notes', notes);
+          afficher();
+        } catch (e) { erreur = e.message; break; }
+      }
+    }
+  } catch (e) { erreur = e.message; }
+  envoi = false;
+  etat(erreur);
+  montrerAttente();
+}
+
+async function montrerAttente() {
+  const n = (await file('readonly', s => s.getAll())).length;
+  $('attente').replaceChildren(...(n ? [bouton(`⏳ ${n} en attente, réessayer`, envoyer)] : []));
+}
+
+async function ajouter(action, donnees) {
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const item = {id, action, donnees: {id, date: new Date().toISOString(), ...donnees}};
+  await file('readwrite', s => s.put(item));
+  envoyer();
+}
+
+/* Enregistrement : converti en WAV 16 kHz mono, format accepté quel que soit le téléphone. */
+let rec, morceaux, debut, minuterie, verrouEcran;
+const MAX = 7 * 60;
+
+$('micro').onclick = async () => {
+  if (rec && rec.state === 'recording') return rec.stop();
+  try {
+    const flux = await navigator.mediaDevices.getUserMedia({audio: true});
+    morceaux = [];
+    rec = new MediaRecorder(flux);
+    rec.ondataavailable = e => morceaux.push(e.data);
+    rec.onstop = async () => {
+      flux.getTracks().forEach(t => t.stop());
+      clearInterval(minuterie);
+      verrouEcran?.release();
+      $('micro').textContent = '🎙️';
+      $('micro').classList.remove('actif');
+      etat('Préparation…');
+      try {
+        const wav = await versWav(new Blob(morceaux, {type: rec.mimeType}));
+        await ajouter('audio', {audio: await base64(wav)});
+      } catch (e) { etat('Erreur audio : ' + e.message); }
+    };
+    rec.start();
+    debut = Date.now();
+    verrouEcran = await navigator.wakeLock?.request('screen').catch(() => null);
+    $('micro').textContent = '⏹️';
+    $('micro').classList.add('actif');
+    minuterie = setInterval(() => {
+      const s = Math.floor((Date.now() - debut) / 1000);
+      etat(`● Enregistrement ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} (max 7 min)`);
+      if (s >= MAX && rec.state === 'recording') rec.stop();
+    }, 500);
+  } catch (e) { etat('Micro inaccessible : autorise-le dans les réglages du navigateur.'); }
+};
+
+async function versWav(blob) {
+  const ctx = new AudioContext();
+  const son = await ctx.decodeAudioData(await blob.arrayBuffer());
+  ctx.close();
+  const hz = 16000;
+  const hors = new OfflineAudioContext(1, Math.ceil(son.duration * hz), hz);
+  const src = hors.createBufferSource();
+  src.buffer = son; src.connect(hors.destination); src.start();
+  const data = (await hors.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + data.length * 2));
+  const txt = (p, s) => [...s].forEach((c, i) => v.setUint8(p + i, c.charCodeAt(0)));
+  txt(0, 'RIFF'); v.setUint32(4, 36 + data.length * 2, true); txt(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, hz, true); v.setUint32(28, hz * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  txt(36, 'data'); v.setUint32(40, data.length * 2, true);
+  data.forEach((x, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, x)) * 32767, true));
+  return new Blob([v], {type: 'audio/wav'});
+}
+const base64 = blob => new Promise((ok, non) => {
+  const f = new FileReader();
+  f.onload = () => ok(f.result.split(',')[1]);
+  f.onerror = () => non(f.error);
+  f.readAsDataURL(blob);
+});
+
+/* Affichage */
+function afficher() {
+  const q = $('recherche').value.trim().toLowerCase().replace(/^#/, '');
+  const vues = notes.filter(n => !q || `${n.titre} ${n.texte} ${n.tags} ${n.resume}`.toLowerCase().includes(q));
+  $('liste').replaceChildren(...vues.map(n => {
+    const a = el('article', null, {onclick: () => ouvrir(n)});
+    a.append(el('h2', n.titre), el('p', n.resume || n.texte.slice(0, 140)),
+      el('small', new Date(n.date).toLocaleString('fr-FR', {dateStyle: 'medium', timeStyle: 'short'}) +
+        (n.tags ? ' · ' + n.tags.split(',').map(t => '#' + t.trim()).join(' ') : '')));
+    return a;
+  }));
+  if (!vues.length) $('liste').append(el('p', q ? 'Aucun résultat.' : 'Appuie sur le micro pour ta première idée.'));
+}
+
+function boite(...contenu) {
+  $('boite').replaceChildren(...contenu, ligne(bouton('Fermer', () => $('boite').close())));
+  if (!$('boite').open) $('boite').showModal();
+}
+function ligne(...e) { const d = el('div', null, {className: 'ligne'}); d.append(...e); return d; }
+
+async function agir(sortie, travail) {
+  sortie.textContent = '…';
+  try { await travail(); } catch (e) { sortie.textContent = e.message; }
+}
+
+function ouvrir(n) {
+  const titre = el('input', null, {value: n.titre});
+  const texte = el('textarea', null, {value: n.texte, rows: 8});
+  const tags = el('input', null, {value: n.tags, placeholder: 'tags, séparés par des virgules'});
+  const sortie = el('p', '', {className: 'sortie'});
+  const enreg = bouton('💾 Enregistrer', () => agir(sortie, async () => {
+    const maj = {id: n.id, titre: titre.value, texte: texte.value, tags: tags.value};
+    await api('modifier', maj);
+    Object.assign(n, maj); garder('notes', notes); afficher();
+    sortie.textContent = 'Enregistré.';
+  }));
+  const formats = ['liste de tâches', 'e-mail', 'publication pour les réseaux sociaux', 'article de blog', 'plan d’action']
+    .map(f => bouton('✨ ' + f, () => agir(sortie, async () => {
+      sortie.textContent = await api('transformer', {id: n.id, format: f});
+    })));
+  const partager = bouton('📤 Partager', () => {
+    const t = sortie.textContent.length > 20 ? sortie.textContent : `${titre.value}\n\n${texte.value}`;
+    navigator.share ? navigator.share({text: t}).catch(() => {}) : navigator.clipboard.writeText(t);
+  });
+  const suppr = bouton('🗑️ Supprimer', () => {
+    if (!confirm('Supprimer cette note et son audio ?')) return;
+    agir(sortie, async () => {
+      await api('supprimer', {id: n.id});
+      notes = notes.filter(x => x.id !== n.id); garder('notes', notes); afficher(); $('boite').close();
+    });
+  });
+  const extras = [];
+  if (n.resume) extras.push(el('p', n.resume));
+  if (n.taches) extras.push(el('p', 'À faire :\n' + n.taches.split('\n').map(t => '☐ ' + t).join('\n'), {className: 'sortie'}));
+  if (/^https:\/\//.test(n.audio)) extras.push(el('a', '▶️ Écouter l’audio (Drive)', {href: n.audio, target: '_blank', rel: 'noopener'}));
+  boite(ligne(titre), ...extras, ligne(texte), ligne(tags), ligne(enreg, partager, suppr), ligne(...formats), sortie);
+}
+
+$('ecrire').onclick = () => {
+  const t = el('textarea', null, {placeholder: 'Ton idée…'});
+  boite(t, ligne(bouton('Ajouter', () => {
+    if (!t.value.trim()) return;
+    ajouter('texte', {texte: t.value.trim()}); $('boite').close();
+  })));
+};
+
+$('demander').onclick = () => {
+  const q = el('input', null, {placeholder: 'Ex. : quelles idées pour mon projet ?'});
+  const sortie = el('p', '', {className: 'sortie'});
+  boite(el('h2', 'Demande à tes notes'), ligne(q, bouton('OK', () => q.value.trim() &&
+    agir(sortie, async () => { sortie.textContent = await api('demander', {question: q.value.trim()}); }))), sortie);
+};
+
+async function actualiser() {
+  if (!reglages.url) return;
+  try { etat('Actualisation…'); notes = await api('lister'); garder('notes', notes); afficher(); etat(''); }
+  catch (e) { etat(e.message); }
+}
+
+$('reglages').onclick = () => {
+  const url = el('input', null, {value: reglages.url, placeholder: 'https://script.google.com/macros/s/…/exec'});
+  const code = el('input', null, {value: reglages.code, type: 'password', placeholder: 'Code secret'});
+  boite(el('h2', 'Connexion au Google Sheets'), ligne(url), ligne(code), ligne(bouton('Connecter', async () => {
+    reglages = {url: url.value.trim(), code: code.value}; garder('reglages', reglages);
+    $('boite').close(); await actualiser(); envoyer();
+  })));
+};
+
+$('recherche').oninput = afficher;
+addEventListener('online', envoyer);
+afficher();
+if (!reglages.url) $('reglages').click();
+else actualiser().then(envoyer);
+montrerAttente().catch(() => {});
+</script>
+</body>
+</html>
