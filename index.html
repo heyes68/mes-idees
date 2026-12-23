@@ -194,7 +194,7 @@ function afficher() {
   const vues = notes.filter(n => !q || `${n.titre} ${n.texte} ${n.tags} ${n.resume}`.toLowerCase().includes(q));
   $('liste').replaceChildren(...vues.map(n => {
     const a = el('article', null, {onclick: () => ouvrir(n)});
-    a.append(el('h2', n.titre), el('p', n.resume || n.texte.slice(0, 140)),
+    a.append(el('h2', (n.important ? '⭐ ' : '') + n.titre + (n.pieces ? ' 📎' : '')), el('p', n.texte.length > 140 ? n.resume || n.texte.slice(0, 140) : n.texte),
       el('small', new Date(n.date).toLocaleString('fr-FR', {dateStyle: 'medium', timeStyle: 'short'}) +
         (n.tags ? ' · ' + n.tags.split(',').map(t => '#' + t.trim()).join(' ') : '')));
     return a;
@@ -213,18 +213,22 @@ async function agir(sortie, travail) {
   try { await travail(); } catch (e) { sortie.textContent = e.message; }
 }
 
-function ouvrir(n) {
+function ouvrir(n, saisie) {
   const titre = el('input', null, {value: n.titre});
   const texte = el('textarea', null, {value: n.texte, rows: 8});
   const tags = el('input', null, {value: n.tags, placeholder: 'tags, séparés par des virgules'});
   const sortie = el('p', '', {className: 'sortie'});
+  const important = el('input', null, {type: 'checkbox', checked: !!n.important});
+  important.style.width = 'auto';
+  const caseImportant = el('label');
+  caseImportant.append(important, ' ⭐ Importante');
   const enreg = bouton('💾 Enregistrer', () => agir(sortie, async () => {
-    const maj = {id: n.id, titre: titre.value, texte: texte.value, tags: tags.value};
+    const maj = {id: n.id, titre: titre.value, texte: texte.value, tags: tags.value, important: important.checked};
     await api('modifier', maj);
     Object.assign(n, maj); garder('notes', notes); afficher();
     sortie.textContent = 'Enregistré.';
   }));
-  const formats = ['liste de tâches', 'e-mail', 'publication pour les réseaux sociaux', 'article de blog', 'plan d’action']
+  const formats = ['liste de tâches', 'e-mail', 'plan d’action']
     .map(f => bouton('✨ ' + f, () => agir(sortie, async () => {
       sortie.textContent = await api('transformer', {id: n.id, format: f});
     })));
@@ -243,7 +247,118 @@ function ouvrir(n) {
   if (n.resume) extras.push(el('p', n.resume));
   if (n.taches) extras.push(el('p', 'À faire :\n' + n.taches.split('\n').map(t => '☐ ' + t).join('\n'), {className: 'sortie'}));
   if (/^https:\/\//.test(n.audio)) extras.push(el('a', '▶️ Écouter l’audio (Drive)', {href: n.audio, target: '_blank', rel: 'noopener'}));
-  boite(ligne(titre), ...extras, ligne(texte), ligne(tags), ligne(enreg, partager, suppr), ligne(...formats), sortie);
+  if (n.litterale) {
+    const d = el('details');
+    d.append(el('summary', 'Transcription littérale'), el('p', n.litterale, {className: 'sortie'}));
+    extras.push(d);
+  }
+  const pieces = (n.pieces || '').split('\n').filter(Boolean).map(p => {
+    const i = p.lastIndexOf(' | ');
+    return ligne(el('a', '📎 ' + p.slice(0, i), {href: p.slice(i + 3), target: '_blank', rel: 'noopener'}));
+  });
+  const choisir = (libelle, attrs) => {
+    const champ = el('input', null, {type: 'file', hidden: true, ...attrs});
+    champ.onchange = () => agir(sortie, async () => {
+      const f = champ.files[0];
+      if (!f) return;
+      sortie.textContent = 'Envoi de la pièce jointe…';
+      const blob = await reduire(f);
+      if (blob.size > 10e6) throw new Error('Fichier trop lourd (10 Mo maximum).');
+      const nom = blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg';
+      n.pieces = await api('joindre', {id: n.id, nom, type: blob.type, data: await base64(blob)});
+      garder('notes', notes); afficher();
+      // On garde les modifications de texte en cours.
+      ouvrir(n, {titre: titre.value, texte: texte.value, tags: tags.value});
+    });
+    const d = el('span');
+    d.append(champ, bouton(libelle, () => champ.click()));
+    return d;
+  };
+  boite(el('small', 'Tu peux corriger le titre et le texte, puis appuyer sur Enregistrer.'), ligne(titre), ligne(texte), ligne(tags),
+    ligne(caseImportant), ligne(enreg, partager, suppr),
+    ligne(choisir('📷 Photo', {accept: 'image/*', capture: 'environment'}), choisir('📎 Pièce jointe', {})), ...pieces,
+    ligne(bouton('📧 Envoyer par e-mail', () => courriel(titre.value, texte.value)),
+      bouton('📅 Rendez-vous', () => rendezVous(n.id, titre.value, texte.value))),
+    ...extras, ligne(...formats), sortie);
+  if (saisie) { titre.value = saisie.titre; texte.value = saisie.texte; tags.value = saisie.tags; }
+}
+
+/* Réduit les photos avant l'envoi. */
+async function reduire(f) {
+  if (!/^image\/(jpeg|png|webp)$/.test(f.type)) return f;
+  const image = await createImageBitmap(f);
+  const k = Math.min(1, 1600 / Math.max(image.width, image.height));
+  const c = el('canvas', null, {width: Math.round(image.width * k), height: Math.round(image.height * k)});
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+  x.drawImage(image, 0, 0, c.width, c.height);
+  return new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.85));
+}
+
+const champ = (libelle, attrs) => {
+  const l = el('label', libelle);
+  l.style.cssText = 'display:block;margin:8px 0';
+  const i = el('input', null, attrs);
+  l.append(i);
+  return [l, i];
+};
+
+function courriel(titre, texte) {
+  const [la, a] = champ('Destinataire (vide = moi)', {type: 'email'});
+  const sortie = el('p', '', {className: 'sortie'});
+  boite(el('h2', 'Envoyer par e-mail'), la, ligne(bouton('Envoyer', () => agir(sortie, async () => {
+    await api('envoyer', {destinataire: a.value, sujet: titre, corps: texte});
+    sortie.textContent = 'E-mail envoyé.';
+  }))), sortie);
+}
+
+/* Fichier .ics (format reconnu par tous les agendas). */
+const dateIcs = d => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+const texteIcs = s => String(s).replace(/\\/g, '\\\\').replace(/[;,]/g, '\\$&').replace(/\r?\n/g, '\\n');
+function fabriquerIcs(r) {
+  const lignes = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Mes Idees//FR', 'BEGIN:VEVENT',
+    'UID:' + r.id + '@mes-idees', 'DTSTAMP:' + dateIcs(new Date()), 'DTSTART:' + dateIcs(r.debut),
+    'DTEND:' + dateIcs(r.fin), 'SUMMARY:' + texteIcs(r.titre), 'LOCATION:' + texteIcs(r.lieu),
+    'DESCRIPTION:' + texteIcs(r.texte), 'BEGIN:VALARM', 'TRIGGER:-PT30M', 'ACTION:DISPLAY',
+    'DESCRIPTION:Rappel', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'];
+  // Les lignes longues doivent être repliées.
+  return lignes.map(l => l.match(/.{1,60}/gu)?.join('\r\n ') ?? l).join('\r\n') + '\r\n';
+}
+
+async function rendezVous(id, titre, texte) {
+  const [lt, t] = champ('Titre', {value: titre});
+  const [ld, d] = champ('Date et heure', {type: 'datetime-local'});
+  const [lm, m] = champ('Durée (minutes)', {type: 'number', value: 60, min: 5});
+  const [ll, lieu] = champ('Lieu', {});
+  const [la, a] = champ('Destinataire de l’e-mail (vide = moi)', {type: 'email'});
+  const sortie = el('p', 'Recherche de la date dans la note…', {className: 'sortie'});
+  const lire = () => {
+    if (!d.value) throw new Error('Indique la date et l’heure.');
+    const debut = new Date(d.value);
+    return {id, titre: t.value, texte, lieu: lieu.value, debut, fin: new Date(+debut + (+m.value || 60) * 60000)};
+  };
+  const essayer = f => () => { try { f(lire()); } catch (e) { sortie.textContent = e.message; } };
+  boite(el('h2', 'Rendez-vous'), lt, ld, lm, ll, la, ligne(
+    bouton('📅 Google Agenda', essayer(r => window.open('https://calendar.google.com/calendar/render?' +
+      new URLSearchParams({action: 'TEMPLATE', text: r.titre, dates: dateIcs(r.debut) + '/' + dateIcs(r.fin),
+        details: r.texte.slice(0, 1500), location: r.lieu}), '_blank'))),
+    bouton('📧 Envoyer le .ics', essayer(r => agir(sortie, async () => {
+      await api('envoyer', {destinataire: a.value, sujet: 'Rendez-vous : ' + r.titre, corps: r.texte, ics: fabriquerIcs(r)});
+      sortie.textContent = 'E-mail envoyé.';
+    }))),
+    bouton('⬇️ Télécharger le .ics', essayer(r => {
+      const url = URL.createObjectURL(new Blob([fabriquerIcs(r)], {type: 'text/calendar'}));
+      el('a', null, {href: url, download: 'rendez-vous.ics'}).click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    }))), sortie);
+  try {
+    const p = await api('rdv', {titre, texte, maintenant: new Date().toLocaleString('fr-FR', {dateStyle: 'full', timeStyle: 'short'})});
+    if (p.titre) t.value = p.titre;
+    if (p.debut && !d.value) d.value = p.debut.slice(0, 16);
+    if (p.duree) m.value = p.duree;
+    if (p.lieu) lieu.value = p.lieu;
+    sortie.textContent = d.value ? 'Vérifie la date avant de continuer.' : 'Aucune date trouvée : indique-la.';
+  } catch (e) { sortie.textContent = e.message; }
 }
 
 $('ecrire').onclick = () => {
