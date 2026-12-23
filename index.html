@@ -228,7 +228,7 @@ function ouvrir(n, saisie) {
     Object.assign(n, maj); garder('notes', notes); afficher();
     sortie.textContent = 'Enregistré.';
   }));
-  const formats = ['liste de tâches', 'e-mail', 'plan d’action']
+  const formats = ['liste de tâches', 'plan d’action']
     .map(f => bouton('✨ ' + f, () => agir(sortie, async () => {
       sortie.textContent = await api('transformer', {id: n.id, format: f});
     })));
@@ -245,7 +245,7 @@ function ouvrir(n, saisie) {
   });
   const extras = [];
   if (n.resume) extras.push(el('p', n.resume));
-  if (n.taches) extras.push(el('p', 'À faire :\n' + n.taches.split('\n').map(t => '☐ ' + t).join('\n'), {className: 'sortie'}));
+  if (n.taches) extras.push(cases(n, sortie));
   if (/^https:\/\//.test(n.audio)) extras.push(el('a', '▶️ Écouter l’audio (Drive)', {href: n.audio, target: '_blank', rel: 'noopener'}));
   if (n.litterale) {
     const d = el('details');
@@ -277,7 +277,7 @@ function ouvrir(n, saisie) {
   boite(el('small', 'Tu peux corriger le titre et le texte, puis appuyer sur Enregistrer.'), ligne(titre), ligne(texte), ligne(tags),
     ligne(caseImportant), ligne(enreg, partager, suppr),
     ligne(choisir('📷 Photo', {accept: 'image/*', capture: 'environment'}), choisir('📎 Pièce jointe', {})), ...pieces,
-    ligne(bouton('📧 Envoyer par e-mail', () => courriel(titre.value, texte.value)),
+    ligne(bouton('📧 Envoyer par e-mail', () => courriel(n, titre.value, texte.value)),
       bouton('📅 Rendez-vous', () => rendezVous(n.id, titre.value, texte.value))),
     ...extras, ligne(...formats), sortie);
   if (saisie) { titre.value = saisie.titre; texte.value = saisie.texte; tags.value = saisie.tags; }
@@ -303,13 +303,66 @@ const champ = (libelle, attrs) => {
   return [l, i];
 };
 
-function courriel(titre, texte) {
+function courriel(n, titre, texte) {
   const [la, a] = champ('Destinataire (vide = moi)', {type: 'email'});
+  const [ls, sujet] = champ('Titre', {value: titre});
+  const corps = el('textarea', null, {value: texte, rows: 8});
+  const existantes = (n.pieces || '').split('\n').filter(Boolean).map(p => {
+    const [l, c] = champ('', {type: 'checkbox', checked: true});
+    c.style.cssText = 'width:auto;margin-right:8px';
+    l.append('📎 ' + p.slice(0, p.lastIndexOf(' | ')));
+    return {l, c, p};
+  });
+  const [lf, ajout] = champ('Ajouter des pièces jointes', {type: 'file', multiple: true});
   const sortie = el('p', '', {className: 'sortie'});
-  boite(el('h2', 'Envoyer par e-mail'), la, ligne(bouton('Envoyer', () => agir(sortie, async () => {
-    await api('envoyer', {destinataire: a.value, sujet: titre, corps: texte});
-    sortie.textContent = 'E-mail envoyé.';
-  }))), sortie);
+  const envoyerMail = bouton('📧 Envoyer', async () => {
+    envoyerMail.disabled = true; // évite un double envoi
+    await agir(sortie, async () => {
+      sortie.textContent = 'Envoi…';
+      const fichiers = [];
+      let total = 0;
+      for (const f of ajout.files) {
+        const blob = await reduire(f);
+        total += blob.size;
+        if (total > 15e6) throw new Error('Pièces jointes trop lourdes (15 Mo maximum).');
+        fichiers.push({nom: blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg',
+          type: blob.type, data: await base64(blob)});
+      }
+      await api('envoyer', {id: n.id, destinataire: a.value, sujet: sujet.value, corps: corps.value,
+        pieces: existantes.filter(x => x.c.checked).map(x => x.p), fichiers});
+      sortie.textContent = 'E-mail envoyé.';
+    });
+    envoyerMail.disabled = false;
+  });
+  boite(el('h2', 'Envoyer par e-mail'), la, ls, corps, ...existantes.map(x => x.l), lf,
+    ligne(envoyerMail, bouton('↩️ Retour à la note', () => ouvrir(n))), sortie);
+}
+
+/* Tâches : une ligne par tâche, les tâches faites commencent par « ☑ ». */
+function cases(n, sortie) {
+  const bloc = el('div', 'À faire :');
+  let dernier = Promise.resolve();
+  n.taches.split('\n').forEach((t, i) => {
+    const l = el('label');
+    l.style.cssText = 'display:flex;gap:10px;align-items:center;padding:6px 0';
+    const c = el('input', null, {type: 'checkbox', checked: t.startsWith('☑ ')});
+    c.style.cssText = 'width:22px;height:22px;flex:none';
+    const s = el('span', t.replace(/^☑ /, ''));
+    const barrer = () => { s.style.textDecoration = c.checked ? 'line-through' : 'none'; };
+    barrer();
+    c.onchange = () => {
+      const lignes = n.taches.split('\n');
+      lignes[i] = (c.checked ? '☑ ' : '') + s.textContent;
+      const taches = n.taches = lignes.join('\n');
+      garder('notes', notes); barrer();
+      // Les envois se suivent pour que le dernier état coché gagne.
+      dernier = dernier.then(() => api('cocher', {id: n.id, taches}))
+        .catch(e => { sortie.textContent = 'Case non enregistrée : ' + e.message; });
+    };
+    l.append(c, s);
+    bloc.append(l);
+  });
+  return bloc;
 }
 
 /* Fichier .ics (format reconnu par tous les agendas). */
