@@ -31,10 +31,20 @@ small{color:var(--doux)}
 dialog{width:min(94vw,560px);max-height:88vh;border:1px solid var(--trait);border-radius:18px;background:var(--fond);color:var(--texte);padding:16px}
 #etat{color:var(--accent);min-height:22px}
 .sortie{white-space:pre-wrap;user-select:text}
+nav{display:flex;gap:8px;margin-bottom:10px}
+nav button{flex:1}
+nav button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+article{color:#1d1b18;display:flex;justify-content:space-between;gap:10px;align-items:center}
+article small{color:#475569;white-space:nowrap}
+select{width:100%}
+.tache{display:flex;gap:10px;align-items:center;padding:4px 0}
+.tache input{width:22px;height:22px;flex:none}
+.tache span{flex:1}
 </style>
 </head>
 <body>
 <h1>Mes Idées <button id="reglages" aria-label="Réglages">⚙️</button></h1>
+<nav id="onglets"></nav>
 <input id="recherche" type="search" placeholder="Rechercher un mot ou un #tag">
 <div id="etat" role="status"></div>
 <div id="attente"></div>
@@ -128,39 +138,47 @@ async function ajouter(action, donnees) {
 }
 
 /* Enregistrement : converti en WAV 16 kHz mono, format accepté quel que soit le téléphone. */
-let rec, morceaux, debut, minuterie, verrouEcran;
+let rec, verrouEcran;
 const MAX = 7 * 60;
 
-$('micro').onclick = async () => {
-  if (rec && rec.state === 'recording') return rec.stop();
+async function enregistrer(btn, surWav, statut) {
+  if (rec && rec.state === 'recording') {
+    if (rec.bouton === btn) rec.stop();
+    return;
+  }
   try {
     const flux = await navigator.mediaDevices.getUserMedia({audio: true});
-    morceaux = [];
-    rec = new MediaRecorder(flux);
-    rec.ondataavailable = e => morceaux.push(e.data);
-    rec.onstop = async () => {
+    const morceaux = [], libelle = btn.textContent;
+    let minuterie;
+    const r = rec = new MediaRecorder(flux);
+    r.bouton = btn;
+    r.ondataavailable = e => morceaux.push(e.data);
+    r.onstop = async () => {
       flux.getTracks().forEach(t => t.stop());
       clearInterval(minuterie);
       verrouEcran?.release();
-      $('micro').textContent = '🎙️';
-      $('micro').classList.remove('actif');
-      etat('Préparation…');
-      try {
-        const wav = await versWav(new Blob(morceaux, {type: rec.mimeType}));
-        await ajouter('audio', {audio: await base64(wav)});
-      } catch (e) { etat('Erreur audio : ' + e.message); }
+      btn.textContent = libelle;
+      btn.classList.remove('actif');
+      statut('Préparation…');
+      try { await surWav(await versWav(new Blob(morceaux, {type: r.mimeType}))); }
+      catch (e) { statut('Erreur audio : ' + e.message); }
     };
-    rec.start();
-    debut = Date.now();
-    verrouEcran = await navigator.wakeLock?.request('screen').catch(() => null);
-    $('micro').textContent = '⏹️';
-    $('micro').classList.add('actif');
+    r.start();
+    const debut = Date.now();
+    btn.textContent = '⏹️';
+    btn.classList.add('actif');
     minuterie = setInterval(() => {
       const s = Math.floor((Date.now() - debut) / 1000);
-      etat(`● Enregistrement ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} (max 7 min)`);
-      if (s >= MAX && rec.state === 'recording') rec.stop();
+      statut(`● Enregistrement ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} (max 7 min)`);
+      if (s >= MAX && r.state === 'recording') r.stop();
     }, 500);
-  } catch (e) { etat('Micro inaccessible : autorise-le dans les réglages du navigateur.'); }
+    verrouEcran = await navigator.wakeLock?.request('screen').catch(() => null);
+  } catch (e) { statut('Micro inaccessible : autorise-le dans les réglages du navigateur.'); }
+}
+
+$('micro').onclick = () => {
+  const page = pageActive;
+  enregistrer($('micro'), async wav => ajouter('audio', {audio: await base64(wav), page}), etat);
 };
 
 async function versWav(blob) {
@@ -189,23 +207,43 @@ const base64 = blob => new Promise((ok, non) => {
 });
 
 /* Affichage */
+const PAGES = ['Idées', 'David', 'Rayce'];
+const STATUTS = {'Backlog': '#E2E8F0', 'En cours': '#DBEAFE', 'Terminé': '#D1FAE5'};
+let pageActive = lire('page', 'Idées');
+
+const dateCourte = d => new Date(d + 'T12:00').toLocaleDateString('fr-FR', {day: 'numeric', month: 'short', year: 'numeric'});
+/* Terminées en bas, puis la date limite la plus proche, les idées sans date ensuite. */
+const comparer = (a, b) => (a.statut === 'Terminé') - (b.statut === 'Terminé') ||
+  (a.echeance || '9999').localeCompare(b.echeance || '9999') || b.date.localeCompare(a.date);
+
 function afficher() {
+  $('onglets').replaceChildren(...PAGES.map(p => {
+    const b = bouton(p, () => { pageActive = p; garder('page', p); afficher(); });
+    b.setAttribute('aria-pressed', p === pageActive);
+    return b;
+  }));
   const q = $('recherche').value.trim().toLowerCase().replace(/^#/, '');
-  const vues = notes.filter(n => !q || `${n.titre} ${n.texte} ${n.tags} ${n.resume}`.toLowerCase().includes(q));
+  const vues = notes.filter(n => (n.page || 'Idées') === pageActive &&
+    (!q || `${n.titre} ${n.texte} ${n.tags} ${n.resume} ${n.taches}`.toLowerCase().includes(q))).sort(comparer);
   $('liste').replaceChildren(...vues.map(n => {
     const a = el('article', null, {onclick: () => ouvrir(n)});
-    a.append(el('h2', (n.important ? '⭐ ' : '') + n.titre + (n.pieces ? ' 📎' : '')), el('p', n.texte.length > 140 ? n.resume || n.texte.slice(0, 140) : n.texte),
-      el('small', new Date(n.date).toLocaleString('fr-FR', {dateStyle: 'medium', timeStyle: 'short'}) +
-        (n.tags ? ' · ' + n.tags.split(',').map(t => '#' + t.trim()).join(' ') : '')));
+    a.style.background = STATUTS[n.statut] || STATUTS.Backlog;
+    a.title = n.statut || 'Backlog';
+    a.append(el('h2', (n.important ? '⭐ ' : '') + n.titre + (n.pieces ? ' 📎' : '')));
+    if (n.echeance) a.append(el('small', '📅 ' + dateCourte(n.echeance)));
     return a;
   }));
-  if (!vues.length) $('liste').append(el('p', q ? 'Aucun résultat.' : 'Appuie sur le micro pour ta première idée.'));
+  if (!vues.length) $('liste').append(el('p', q ? 'Aucun résultat.' : 'Aucune idée sur cette page. Appuie sur le micro.'));
 }
 
 function boite(...contenu) {
+  if (rec && rec.state === 'recording' && rec.bouton !== $('micro')) rec.stop();
   $('boite').replaceChildren(...contenu, ligne(bouton('Fermer', () => $('boite').close())));
   if (!$('boite').open) $('boite').showModal();
 }
+$('boite').addEventListener('close', () => {
+  if (rec && rec.state === 'recording' && rec.bouton !== $('micro')) rec.stop();
+});
 function ligne(...e) { const d = el('div', null, {className: 'ligne'}); d.append(...e); return d; }
 
 async function agir(sortie, travail) {
@@ -213,74 +251,166 @@ async function agir(sortie, travail) {
   try { await travail(); } catch (e) { sortie.textContent = e.message; }
 }
 
-function ouvrir(n, saisie) {
-  const titre = el('input', null, {value: n.titre});
-  const texte = el('textarea', null, {value: n.texte, rows: 8});
-  const tags = el('input', null, {value: n.tags, placeholder: 'tags, séparés par des virgules'});
+const listeTaches = n => (n.taches || '').split('\n').filter(Boolean);
+const avecTaches = (texte, n) => texte + (listeTaches(n).length ? '\n\nÀ faire :\n' +
+  listeTaches(n).map(t => t.startsWith('☑ ') ? t : '☐ ' + t).join('\n') : '');
+
+/* Les enregistrements se suivent pour que le dernier état gagne. */
+let file_maj = Promise.resolve();
+function sauver(n, champs) {
+  Object.assign(n, champs); garder('notes', notes); afficher();
+  const envoiMaj = file_maj.then(() => api('modifier', {id: n.id, ...champs}));
+  file_maj = envoiMaj.catch(() => {});
+  return envoiMaj;
+}
+
+function ouvrir(n) {
   const sortie = el('p', '', {className: 'sortie'});
-  const important = el('input', null, {type: 'checkbox', checked: !!n.important});
+  const dire = t => { sortie.textContent = t; };
+  const [lt, titre] = champ('Titre', {value: n.titre});
+  const texte = el('textarea', null, {value: n.texte, rows: 8});
+  const [lg, tags] = champ('Tags', {value: n.tags, placeholder: 'séparés par des virgules'});
+  const [ld, echeance] = champ('Date limite', {type: 'date', value: n.echeance || ''});
+  const choix = (libelle, valeurs, valeur) => {
+    const s = el('select');
+    s.append(...valeurs.map(v => el('option', v)));
+    s.value = valeur;
+    const l = el('label', libelle);
+    l.style.cssText = 'display:block;flex:1';
+    l.append(s);
+    return [l, s];
+  };
+  const [ls, statut] = choix('Statut', Object.keys(STATUTS), n.statut || 'Backlog');
+  const [lp, page] = choix('Page', PAGES, n.page || 'Idées');
+  const [li, important] = champ('⭐ Importante ', {type: 'checkbox', checked: !!n.important});
   important.style.width = 'auto';
-  const caseImportant = el('label');
-  caseImportant.append(important, ' ⭐ Importante');
-  const enreg = bouton('💾 Enregistrer', () => agir(sortie, async () => {
-    const maj = {id: n.id, titre: titre.value, texte: texte.value, tags: tags.value, important: important.checked};
-    await api('modifier', maj);
-    Object.assign(n, maj); garder('notes', notes); afficher();
-    sortie.textContent = 'Enregistré.';
+  const champs = () => ({titre: titre.value, texte: texte.value, tags: tags.value, echeance: echeance.value,
+    statut: statut.value, page: page.value, important: important.checked});
+  const enregistrerNote = () => agir(sortie, async () => { await sauver(n, champs()); dire('Enregistré.'); });
+  [echeance, statut, page].forEach(c => { c.onchange = enregistrerNote; });
+
+  /* Tâches */
+  const zone = el('div');
+  const majTaches = liste => agir(sortie, async () => {
+    const p = sauver(n, {taches: liste.join('\n')}); dessiner(); await p; dire('');
+  });
+  const ajouterTaches = nouvelles => majTaches([...listeTaches(n), ...nouvelles.map(t => String(t).trim()).filter(Boolean)]);
+  function dessiner() {
+    zone.replaceChildren(...listeTaches(n).map((t, i) => {
+      const l = el('div', null, {className: 'tache'});
+      const c = el('input', null, {type: 'checkbox', checked: t.startsWith('☑ ')});
+      const s = el('span', t.replace(/^☑ /, ''));
+      s.style.textDecoration = c.checked ? 'line-through' : 'none';
+      c.onchange = () => { const x = listeTaches(n); x[i] = (c.checked ? '☑ ' : '') + s.textContent; majTaches(x); };
+      const moins = bouton('✕', () => majTaches(listeTaches(n).filter((_, j) => j !== i)));
+      moins.setAttribute('aria-label', 'Supprimer la tâche');
+      l.append(c, s, moins);
+      return l;
+    }));
+  }
+  dessiner();
+  const saisie = el('input', null, {placeholder: 'Nouvelle tâche'});
+  const plus = () => { if (saisie.value.trim()) { ajouterTaches([saisie.value]); saisie.value = ''; } };
+  saisie.onkeydown = e => { if (e.key === 'Enter') plus(); };
+
+  /* Dictée : le résultat est ajouté puis enregistré. L'audio est gardé si l'envoi échoue. */
+  const reprise = el('div');
+  const micro = (libelle, mode) => {
+    const b = bouton(libelle, () => enregistrer(b, async wav => {
+      const audio = await base64(wav);
+      const envoyerDictee = async () => {
+        reprise.replaceChildren();
+        dire('Transcription…');
+        try {
+          const r = await api('dicter', {mode, audio});
+          if (mode === 'taches') await ajouterTaches(r.taches);
+          else {
+            texte.value = [texte.value.trim(), r.texte].filter(Boolean).join('\n');
+            await sauver(n, champs());
+            dire('Texte ajouté.');
+          }
+        } catch (e) { dire(e.message); reprise.replaceChildren(bouton('↻ Réessayer la dictée', envoyerDictee)); }
+      };
+      await envoyerDictee();
+    }, dire));
+    return b;
+  };
+  const extraire = bouton('✨ Tâches à partir du texte', () => agir(sortie, async () => {
+    const trouvees = await api('taches', {texte: texte.value});
+    const connues = listeTaches(n).map(t => t.replace(/^☑ /, '').toLowerCase());
+    await ajouterTaches(trouvees.filter(t => !connues.includes(String(t).toLowerCase())));
   }));
-  const formats = ['liste de tâches', 'plan d’action']
-    .map(f => bouton('✨ ' + f, () => agir(sortie, async () => {
-      sortie.textContent = await api('transformer', {id: n.id, format: f});
-    })));
+
+  /* Pièces jointes */
+  const pieces = el('div');
+  function dessinerPieces() {
+    pieces.replaceChildren(...(n.pieces || '').split('\n').filter(Boolean).map(p => {
+      const i = p.lastIndexOf(' | ');
+      const a = el('a', '📎 ' + p.slice(0, i), {href: p.slice(i + 3), target: '_blank', rel: 'noopener'});
+      a.style.flex = 1;
+      const moins = bouton('✕', () => {
+        if (!confirm('Supprimer cette pièce jointe ?')) return;
+        agir(sortie, async () => {
+          n.pieces = await api('retirer', {id: n.id, piece: p});
+          garder('notes', notes); afficher(); dessinerPieces(); dire('Pièce jointe supprimée.');
+        });
+      });
+      moins.setAttribute('aria-label', 'Supprimer la pièce jointe');
+      return ligne(a, moins);
+    }));
+  }
+  dessinerPieces();
+  const choisir = (libelle, attrs) => {
+    const fichier = el('input', null, {type: 'file', hidden: true, ...attrs});
+    fichier.onchange = () => agir(sortie, async () => {
+      const f = fichier.files[0];
+      if (!f) return;
+      dire('Envoi de la pièce jointe…');
+      const p = await preparer(f);
+      if (p.taille > 10e6) throw new Error('Fichier trop lourd (10 Mo maximum).');
+      n.pieces = await api('joindre', {id: n.id, nom: p.nom, type: p.type, data: p.data});
+      garder('notes', notes); afficher(); dessinerPieces(); dire('Pièce jointe ajoutée.');
+      fichier.value = '';
+    });
+    const d = el('span');
+    d.append(fichier, bouton(libelle, () => fichier.click()));
+    return d;
+  };
+
+  let resultatIa = '';
   const partager = bouton('📤 Partager', () => {
-    const t = sortie.textContent.length > 20 ? sortie.textContent : `${titre.value}\n\n${texte.value}`;
-    navigator.share ? navigator.share({text: t}).catch(() => {}) : navigator.clipboard.writeText(t);
+    const t = resultatIa || `${titre.value}\n\n${avecTaches(texte.value, n)}`;
+    if (navigator.share) navigator.share({text: t}).catch(() => {});
+    else navigator.clipboard.writeText(t).then(() => dire('Copié.'));
   });
   const suppr = bouton('🗑️ Supprimer', () => {
-    if (!confirm('Supprimer cette note et son audio ?')) return;
+    if (!confirm('Supprimer cette note, son audio et ses pièces jointes ?')) return;
     agir(sortie, async () => {
       await api('supprimer', {id: n.id});
       notes = notes.filter(x => x.id !== n.id); garder('notes', notes); afficher(); $('boite').close();
     });
   });
+  const plan = bouton('✨ plan d’action', () => agir(sortie, async () => {
+    resultatIa = await api('transformer', {id: n.id, format: 'plan d’action'});
+    dire(resultatIa);
+  }));
+
   const extras = [];
   if (n.resume) extras.push(el('p', n.resume));
-  if (n.taches) extras.push(cases(n, sortie));
-  if (/^https:\/\//.test(n.audio)) extras.push(el('a', '▶️ Écouter l’audio (Drive)', {href: n.audio, target: '_blank', rel: 'noopener'}));
   if (n.litterale) {
     const d = el('details');
     d.append(el('summary', 'Transcription littérale'), el('p', n.litterale, {className: 'sortie'}));
     extras.push(d);
   }
-  const pieces = (n.pieces || '').split('\n').filter(Boolean).map(p => {
-    const i = p.lastIndexOf(' | ');
-    return ligne(el('a', '📎 ' + p.slice(0, i), {href: p.slice(i + 3), target: '_blank', rel: 'noopener'}));
-  });
-  const choisir = (libelle, attrs) => {
-    const champ = el('input', null, {type: 'file', hidden: true, ...attrs});
-    champ.onchange = () => agir(sortie, async () => {
-      const f = champ.files[0];
-      if (!f) return;
-      sortie.textContent = 'Envoi de la pièce jointe…';
-      const blob = await reduire(f);
-      if (blob.size > 10e6) throw new Error('Fichier trop lourd (10 Mo maximum).');
-      const nom = blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg';
-      n.pieces = await api('joindre', {id: n.id, nom, type: blob.type, data: await base64(blob)});
-      garder('notes', notes); afficher();
-      // On garde les modifications de texte en cours.
-      ouvrir(n, {titre: titre.value, texte: texte.value, tags: tags.value});
-    });
-    const d = el('span');
-    d.append(champ, bouton(libelle, () => champ.click()));
-    return d;
-  };
-  boite(el('small', 'Tu peux corriger le titre et le texte, puis appuyer sur Enregistrer.'), ligne(titre), ligne(texte), ligne(tags),
-    ligne(caseImportant), ligne(enreg, partager, suppr),
-    ligne(choisir('📷 Photo', {accept: 'image/*', capture: 'environment'}), choisir('📎 Pièce jointe', {})), ...pieces,
-    ligne(bouton('📧 Envoyer par e-mail', () => courriel(n, titre.value, texte.value)),
-      bouton('📅 Rendez-vous', () => rendezVous(n.id, titre.value, texte.value))),
-    ...extras, ligne(...formats), sortie);
-  if (saisie) { titre.value = saisie.titre; texte.value = saisie.texte; tags.value = saisie.tags; }
+  if (/^https:\/\//.test(n.audio)) extras.push(el('a', '▶️ Écouter l’audio (Drive)', {href: n.audio, target: '_blank', rel: 'noopener'}));
+
+  boite(lt, ligne(ls, lp), ld, texte, ligne(micro('🎙️ Dicter du texte', 'texte')), lg, li,
+    ligne(bouton('💾 Enregistrer', enregistrerNote), partager, suppr), sortie, reprise,
+    el('h2', 'À faire'), zone, ligne(saisie, bouton('➕ Ajouter', plus)), ligne(micro('🎙️ Dicter des tâches', 'taches'), extraire),
+    el('h2', 'Pièces jointes'), pieces, ligne(choisir('📷 Photo', {accept: 'image/*', capture: 'environment'}), choisir('📎 Pièce jointe', {})),
+    ligne(bouton('📧 Envoyer par e-mail', async () => { await sauver(n, champs()).catch(() => {}); courriel(n); }),
+      bouton('📅 Rendez-vous', () => rendezVous(n.id, titre.value, avecTaches(texte.value, n)))),
+    ...extras, ligne(plan));
 }
 
 /* Réduit les photos avant l'envoi. */
@@ -303,17 +433,34 @@ const champ = (libelle, attrs) => {
   return [l, i];
 };
 
-function courriel(n, titre, texte) {
+async function preparer(f) {
+  const blob = await reduire(f);
+  return {nom: blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg', type: blob.type,
+    taille: blob.size, data: await base64(blob)};
+}
+
+function courriel(n) {
   const [la, a] = champ('Destinataire (vide = moi)', {type: 'email'});
-  const [ls, sujet] = champ('Titre', {value: titre});
-  const corps = el('textarea', null, {value: texte, rows: 8});
-  const existantes = (n.pieces || '').split('\n').filter(Boolean).map(p => {
-    const [l, c] = champ('', {type: 'checkbox', checked: true});
-    c.style.cssText = 'width:auto;margin-right:8px';
-    l.append('📎 ' + p.slice(0, p.lastIndexOf(' | ')));
-    return {l, c, p};
-  });
+  const [ls, sujet] = champ('Titre', {value: n.titre});
+  const corps = el('textarea', null, {value: avecTaches(n.texte, n), rows: 10});
+  // Les pièces de l'idée sont jointes d'office ; ✕ les retire de ce mail seulement.
+  let existantes = (n.pieces || '').split('\n').filter(Boolean), nouveaux = [];
+  const liste = el('div');
+  function dessiner() {
+    const rang = (nom, retirer) => {
+      const s = el('span', '📎 ' + nom);
+      s.style.flex = 1;
+      const b = bouton('✕', () => { retirer(); dessiner(); });
+      b.setAttribute('aria-label', 'Retirer du mail');
+      return ligne(s, b);
+    };
+    liste.replaceChildren(
+      ...existantes.map(p => rang(p.slice(0, p.lastIndexOf(' | ')), () => { existantes = existantes.filter(x => x !== p); })),
+      ...nouveaux.map(f => rang(f.name, () => { nouveaux = nouveaux.filter(x => x !== f); })));
+  }
+  dessiner();
   const [lf, ajout] = champ('Ajouter des pièces jointes', {type: 'file', multiple: true});
+  ajout.onchange = () => { nouveaux.push(...ajout.files); ajout.value = ''; dessiner(); };
   const sortie = el('p', '', {className: 'sortie'});
   const envoyerMail = bouton('📧 Envoyer', async () => {
     envoyerMail.disabled = true; // évite un double envoi
@@ -321,48 +468,19 @@ function courriel(n, titre, texte) {
       sortie.textContent = 'Envoi…';
       const fichiers = [];
       let total = 0;
-      for (const f of ajout.files) {
-        const blob = await reduire(f);
-        total += blob.size;
-        if (total > 15e6) throw new Error('Pièces jointes trop lourdes (15 Mo maximum).');
-        fichiers.push({nom: blob === f ? f.name : f.name.replace(/\.\w+$/, '') + '.jpg',
-          type: blob.type, data: await base64(blob)});
+      for (const f of nouveaux) {
+        const p = await preparer(f);
+        if ((total += p.taille) > 15e6) throw new Error('Pièces jointes trop lourdes (15 Mo maximum).');
+        fichiers.push({nom: p.nom, type: p.type, data: p.data});
       }
       await api('envoyer', {id: n.id, destinataire: a.value, sujet: sujet.value, corps: corps.value,
-        pieces: existantes.filter(x => x.c.checked).map(x => x.p), fichiers});
+        pieces: existantes, fichiers});
       sortie.textContent = 'E-mail envoyé.';
     });
     envoyerMail.disabled = false;
   });
-  boite(el('h2', 'Envoyer par e-mail'), la, ls, corps, ...existantes.map(x => x.l), lf,
+  boite(el('h2', 'Envoyer par e-mail'), la, ls, corps, liste, lf,
     ligne(envoyerMail, bouton('↩️ Retour à la note', () => ouvrir(n))), sortie);
-}
-
-/* Tâches : une ligne par tâche, les tâches faites commencent par « ☑ ». */
-function cases(n, sortie) {
-  const bloc = el('div', 'À faire :');
-  let dernier = Promise.resolve();
-  n.taches.split('\n').forEach((t, i) => {
-    const l = el('label');
-    l.style.cssText = 'display:flex;gap:10px;align-items:center;padding:6px 0';
-    const c = el('input', null, {type: 'checkbox', checked: t.startsWith('☑ ')});
-    c.style.cssText = 'width:22px;height:22px;flex:none';
-    const s = el('span', t.replace(/^☑ /, ''));
-    const barrer = () => { s.style.textDecoration = c.checked ? 'line-through' : 'none'; };
-    barrer();
-    c.onchange = () => {
-      const lignes = n.taches.split('\n');
-      lignes[i] = (c.checked ? '☑ ' : '') + s.textContent;
-      const taches = n.taches = lignes.join('\n');
-      garder('notes', notes); barrer();
-      // Les envois se suivent pour que le dernier état coché gagne.
-      dernier = dernier.then(() => api('cocher', {id: n.id, taches}))
-        .catch(e => { sortie.textContent = 'Case non enregistrée : ' + e.message; });
-    };
-    l.append(c, s);
-    bloc.append(l);
-  });
-  return bloc;
 }
 
 /* Fichier .ics (format reconnu par tous les agendas). */
@@ -418,7 +536,7 @@ $('ecrire').onclick = () => {
   const t = el('textarea', null, {placeholder: 'Ton idée…'});
   boite(t, ligne(bouton('Ajouter', () => {
     if (!t.value.trim()) return;
-    ajouter('texte', {texte: t.value.trim()}); $('boite').close();
+    ajouter('texte', {texte: t.value.trim(), page: pageActive}); $('boite').close();
   })));
 };
 
